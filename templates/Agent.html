@@ -13,13 +13,19 @@ body{font-family:Arial,sans-serif;background:#f4f5f7;direction:rtl;height:100dvh
 #top-bar{background:#fff;border-bottom:1px solid #dde;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;flex-shrink:0;box-shadow:0 1px 4px rgba(0,0,0,0.06);}
 #top-bar .agent-info{font-size:14px;font-weight:600;color:#1a1a2e;}
 #top-bar .agent-info span{color:#4a6cf7;}
-#top-bar a{font-size:12px;color:#888;text-decoration:none;border:1px solid #dde;border-radius:7px;padding:6px 12px;}
+#top-bar a, #top-back-btn{font-size:12px;color:#888;text-decoration:none;border:1px solid #dde;border-radius:7px;padding:6px 12px;background:#fff;cursor:pointer;display:none;font-family:Arial,sans-serif;}
 
 /* ── Main two-pane layout ── */
 #main{flex:1;display:flex;flex-direction:row;overflow:hidden;min-height:0;}
 
 /* list pane = right side (first in DOM, RTL) */
 #list-pane{width:340px;flex-shrink:0;background:#fff;border-left:1px solid #dde;display:flex;flex-direction:column;overflow:hidden;}
+#action-bar{display:flex;gap:8px;padding:10px 14px;border-bottom:1px solid #eee;flex-shrink:0;}
+#action-bar button{flex:1;font-size:12px;color:#555;border:1px solid #dde;border-radius:7px;padding:9px 10px;background:#fff;cursor:pointer;font-family:Arial,sans-serif;display:flex;align-items:center;justify-content:center;gap:5px;}
+#action-bar button:active{background:#f7f8fb;}
+#new-call-btn{color:#4a6cf7;border-color:#c7d2fe;background:#eef2ff;}
+#refresh-btn.spinning .refresh-icon{display:inline-block;animation:spin 0.7s linear;}
+@keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 #list-header{padding:12px 14px;font-size:13px;font-weight:700;color:#555;border-bottom:1px solid #eee;flex-shrink:0;}
 #calls-list{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;}
 
@@ -40,8 +46,6 @@ body{font-family:Arial,sans-serif;background:#f4f5f7;direction:rtl;height:100dvh
 .call-meta{display:flex;gap:10px;flex-wrap:wrap;}
 .meta-item{font-size:11px;color:#888;}
 .meta-item b{color:#333;font-weight:500;}
-#back-btn{display:none;background:none;border:none;font-size:13px;color:#4a6cf7;cursor:pointer;margin-bottom:6px;padding:0;}
-
 #chat-area{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 14px;display:flex;flex-direction:column;gap:8px;}
 
 .msg-wrap{display:flex;flex-direction:column;max-width:88%;}
@@ -75,7 +79,7 @@ body{font-family:Arial,sans-serif;background:#f4f5f7;direction:rtl;height:100dvh
   #list-pane{width:100%;border-left:none;}
   #main.show-chat #list-pane{display:none;}
   #main:not(.show-chat) #chat-pane{display:none;}
-  #back-btn{display:inline-block;}
+  #top-back-btn.visible{display:inline-block;}
 }
 </style>
 </head>
@@ -85,18 +89,21 @@ body{font-family:Arial,sans-serif;background:#f4f5f7;direction:rtl;height:100dvh
 
 <div id="top-bar">
   <div class="agent-info">👤 <span>{{ agent_name }}</span> (קוד {{ agent_code }})</div>
-  <a href="/logout">יציאה</a>
+  <button id="top-back-btn" onclick="showListView()">‹ חזרה לרשימה</button>
 </div>
 
 <div id="main">
   <div id="list-pane">
+    <div id="action-bar">
+      <button id="new-call-btn" onclick="location.href='/new-call'">➕ קריאה חדשה</button>
+      <button id="refresh-btn" onclick="refreshCalls()"><span class="refresh-icon">🔄</span> רענון</button>
+    </div>
     <div id="list-header">הקריאות שלי</div>
     <div id="calls-list" class="loading">טוען קריאות...</div>
   </div>
 
   <div id="chat-pane">
     <div id="call-header">
-      <button id="back-btn" onclick="showListView()">‹ חזרה לרשימה</button>
       <div id="header-content" class="empty-state">בחר קריאה מהרשימה</div>
     </div>
     <div id="chat-area"></div>
@@ -142,6 +149,13 @@ function typeColors(callType) {
   return { border:'#4a6cf7', bg:'#eef2ff', text:'#4a6cf7' }; // 1 or empty
 }
 
+function typeIcon(callType) {
+  const t = String(callType || '').trim();
+  if (t === '2') return '💰'; // גבייה
+  if (t === '3') return '💼'; // תמיכת מכירות
+  return '🏢'; // 1 or empty — משרד
+}
+
 async function atFetch(path, opts={}) {
   const r = await fetch(`https://api.airtable.com/v0/${AIRTABLE_BASE}/${path}`, {
     ...opts,
@@ -159,9 +173,9 @@ async function atFetch(path, opts={}) {
 //  רשימת קריאות (מסונן לפי קוד סוכן + סטטוס)
 // ══════════════════════════════════════
 function buildCallsFormula() {
-  const code = AGENT_CODE.replace(/"/g, '\\"');
+  const code = AGENT_CODE.replace(/[^0-9]/g, '');
   return (
-    `AND({slp-code}="${code}",` +
+    `AND({slp-code}=${code},` +
       `OR(` +
         `NOT({status}='${CLOSED_STATUS}'),` +
         `AND({status}='${CLOSED_STATUS}',DATETIME_DIFF(NOW(),{close_date},'days')<=2)` +
@@ -193,7 +207,7 @@ async function loadCallsList() {
       div.dataset.id = rec.id;
       div.innerHTML = `
         <div class="ci-top">
-          <span class="ci-num" style="color:${colors.text}">🎫 ${fld.call_num || ''}</span>
+          <span class="ci-num" style="color:${colors.text}">${typeIcon(fld.call_type)} ${fld.call_num || ''}</span>
           <span class="ci-status">${fld.status || ''}</span>
         </div>
         <div class="ci-title">${fld.slp_issue || ''}</div>
@@ -222,7 +236,7 @@ function selectCall(rec) {
 
   const colors = typeColors(fld.call_type);
   document.getElementById('header-content').innerHTML = `
-    <div class="call-badge" style="color:${colors.text}">🎫 קריאה מספר ${fld.call_num || ''}</div>
+    <div class="call-badge" style="color:${colors.text}">${typeIcon(fld.call_type)} קריאה מספר ${fld.call_num || ''}</div>
     <div class="call-title">${selectedIssue}</div>
     <div class="call-meta">
       <div class="meta-item">📅 <b>${formatDate(fld.create_date)}</b></div>
@@ -312,7 +326,7 @@ async function sendMessage() {
 
     await atFetch(`${CALLS_TBL}/${selectedCallId}`, {
       method : 'PATCH',
-      body   : JSON.stringify({ fields: { status: 'הודעה חדשה' } })
+      body   : JSON.stringify({ fields: { status: 'סוכן הגיב' } })
     });
 
     await fetch('/notify', {
@@ -342,8 +356,23 @@ async function sendMessage() {
   }
 }
 
-function showChatView(){ document.getElementById('main').classList.add('show-chat'); }
-function showListView(){ document.getElementById('main').classList.remove('show-chat'); }
+function refreshCalls(){
+  const btn = document.getElementById('refresh-btn');
+  btn.classList.add('spinning');
+  Promise.all([
+    loadCallsList(),
+    selectedCallId ? loadMessages() : Promise.resolve()
+  ]).finally(() => btn.classList.remove('spinning'));
+}
+
+function showChatView(){
+  document.getElementById('main').classList.add('show-chat');
+  document.getElementById('top-back-btn').classList.add('visible');
+}
+function showListView(){
+  document.getElementById('main').classList.remove('show-chat');
+  document.getElementById('top-back-btn').classList.remove('visible');
+}
 
 document.getElementById('new-msg').addEventListener('input', function(){
   document.getElementById('send-btn').disabled = !this.value.trim();
