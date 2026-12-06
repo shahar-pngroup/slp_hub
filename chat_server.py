@@ -1,17 +1,13 @@
-import smtplib
 import boto3
 import requests as req
-from datetime import timedelta
-from functools import wraps
+import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from datetime import timedelta
+from functools import wraps
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from dotenv import load_dotenv
 import os
-
-# from Connections.ConnectToSql import connect_to_db_test
-from Connections.ConnectToSql import connect_to_db
-
 load_dotenv()
 
 app = Flask(__name__, template_folder='templates')
@@ -25,35 +21,37 @@ AIRTABLE_BASE_ID = os.getenv('AIRTABLE_SLP2_BASE_ID', '')
 NOTIFY_EMAIL     = 'office@pngroup.co.il'
 S3_BUCKET        = os.getenv('AWS_S3_BUCKET', '')
 SUPPORTERS_TBL   = 'Supporters'
+AGENTS_TBL       = 'OSLP'
 MANAGER_SAP_CODE = 46
 
 
 # ══════════════════════════════════════════════
-#  אימות סוכנים מול SQL (@ZIONA_USERS)
+#  אימות סוכנים מול טבלת oslp ב-Airtable
 # ══════════════════════════════════════════════
 def verify_agent(slp_code, password):
-    """מאמת קוד סוכן + סיסמה מול @ZIONA_USERS. מחזיר dict או None."""
-    query = """
-        select U_slpcode as [slp-code], name as name, U_password as password
-        from [@ZIONA_USERS]
-        where isnull(U_slpcode,0) > 0
-    """
-    connection = connect_to_db()
-    cursor = connection.cursor()
-    try:
-        cursor.execute(query)
-        rows = cursor.fetchall()
-    finally:
-        cursor.close()
-        connection.close()
-
+    """מאמת קוד סוכן + סיסמה מול טבלת OSLP (slp-code / name / password). מחזיר dict או None."""
     slp_code_clean = str(slp_code).strip()
-    for row in rows:
-        row_code = str(row[0]).strip() if row[0] is not None else ''
-        row_name = row[1]
-        row_pass = row[2] if row[2] is not None else ''
-        if row_code == slp_code_clean and row_pass == password:
-            return {'slp_code': row_code, 'name': row_name}
+    try:
+        res = req.get(
+            f'https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AGENTS_TBL}',
+            headers={'Authorization': f'Bearer {AIRTABLE_TOKEN}'},
+            params={
+                'filterByFormula': f"{{slp-code}}={slp_code_clean}",
+                'maxRecords'     : 1
+            }
+        ).json()
+    except Exception as e:
+        print(f'[verify_agent] Airtable error: {e}')
+        return None
+
+    records = res.get('records') or []
+    if not records:
+        return None
+
+    fld      = records[0]['fields']
+    row_pass = str(fld.get('password', ''))
+    if row_pass == password:
+        return {'slp_code': slp_code_clean, 'name': fld.get('name', '')}
     return None
 
 
@@ -118,13 +116,144 @@ def agent_dashboard():
     )
 
 
+@app.route('/new-call')
+@login_required
+def new_call_page():
+    return render_template(
+        'new_call.html',
+        agent_code = session['agent_code'],
+        agent_name = session['agent_name']
+    )
+
+
+# מיפוי סוג קריאה → נמעני מייל (תואם ללוגיקה של ציונה)
+CALL_TYPE_EMAILS = {
+    '1': ['office@pngroup.co.il'],
+    '2': ['yael@pngroup.co.il', 'natali@pngroup.co.il'],
+    '3': ['or@pngroup.co.il'],
+}
+CALL_TYPE_LABELS = {
+    '1': 'משרד/אופרציה',
+    '2': 'גבייה',
+    '3': 'תמיכת מכירות',
+}
+
+
+def _get_next_call_num():
+    res = req.get(
+        f'https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/Calls',
+        headers={'Authorization': f'Bearer {AIRTABLE_TOKEN}'},
+        params={
+            'fields[]'         : 'call_num',
+            'sort[0][field]'   : 'call_num',
+            'sort[0][direction]': 'desc',
+            'maxRecords'       : 1
+        }
+    ).json()
+    records = res.get('records') or []
+    last_num = int(records[0]['fields'].get('call_num', 0)) if records else 0
+    return last_num + 1
+
+
+@app.route('/api/create-call', methods=['POST'])
+@login_required
+def create_call():
+    call_type = request.form.get('call_type', '').strip()
+    issue     = request.form.get('issue', '').strip()
+
+    if call_type not in ('1', '2', '3'):
+        return jsonify({'error': 'סוג קריאה לא תקין'}), 400
+    if not issue:
+        return jsonify({'error': 'יש למלא תוכן קריאה'}), 400
+
+    warnings = []
+
+    try:
+        call_num = _get_next_call_num()
+    except Exception as e:
+        return jsonify({'error': f'שגיאה בקבלת מספר קריאה: {e}'}), 500
+
+    # העלאת קובץ מצורף אם יש
+    attachment_url = None
+    file = request.files.get('file')
+    if file and file.filename:
+        try:
+            s3       = get_s3_client()
+            file_key = f'slp-calls/call_{call_num}_{file.filename}'
+            s3.put_object(
+                Bucket      = S3_BUCKET,
+                Key         = file_key,
+                Body        = file.read(),
+                ContentType = file.content_type or 'application/octet-stream'
+            )
+            attachment_url = f'https://{S3_BUCKET}.s3.eu-north-1.amazonaws.com/{file_key}'
+            print(f'[create_call] S3 upload OK: {attachment_url}')
+        except Exception as e:
+            print(f'[create_call] S3 upload error: {e}')
+            warnings.append(f'העלאת הקובץ נכשלה: {e}')
+
+    from datetime import datetime
+    agent_code_raw = session.get('agent_code', '')
+    try:
+        agent_code_num = int(agent_code_raw)
+    except (TypeError, ValueError):
+        agent_code_num = agent_code_raw  # fallback as-is if not numeric
+
+    fields = {
+        'call_num'   : call_num,
+        # 'create_date': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'),
+        'slp_name'   : session.get('agent_name', ''),
+        'slp_issue'  : issue,
+        'call_type'  : call_type,
+        'slp-code'   : agent_code_num,
+    }
+    if attachment_url:
+        fields['attachment'] = attachment_url
+
+    def _create_record(payload_fields):
+        return req.post(
+            f'https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/Calls',
+            headers={'Authorization': f'Bearer {AIRTABLE_TOKEN}', 'Content-Type': 'application/json'},
+            json={'fields': payload_fields}
+        )
+
+    try:
+        resp = _create_record(fields)
+        if resp.status_code not in (200, 201) and attachment_url:
+            # ייתכן שהשדה attachment לא תקין ב-Airtable (שם/סוג שדה שגוי) — ננסה שוב בלעדיו
+            print(f'[create_call] Airtable error with attachment field: {resp.status_code} {resp.text}')
+            warnings.append(f'שמירת המסמך המצורף נכשלה (שדה attachment): {resp.text}')
+            fields.pop('attachment', None)
+            resp = _create_record(fields)
+        if resp.status_code not in (200, 201):
+            return jsonify({'error': f'שגיאת Airtable: {resp.text}'}), 500
+    except Exception as e:
+        return jsonify({'error': f'שגיאת רשת: {e}'}), 500
+
+    # שליחת מייל לנמענים המתאימים לסוג הקריאה
+    subject = f'נפתחה קריאת סוכנים חדשה במערכת {call_num}'
+    body    = f"הודעה נשלחה מ{session.get('agent_name', '')}\n\n{issue}"
+    for addr in CALL_TYPE_EMAILS.get(call_type, ['office@pngroup.co.il']):
+        try:
+            send_email(subject, body, addr)
+            print(f'[create_call] Email sent to {addr} for call {call_num}')
+        except Exception as mail_err:
+            print(f'[create_call] Failed to send email to {addr}: {mail_err}')
+            warnings.append(f'שליחת מייל ל-{addr} נכשלה: {mail_err}')
+
+    result = {'success': True, 'call_num': call_num}
+    if warnings:
+        result['warnings'] = warnings
+    return jsonify(result)
+
+
 # ══════════════════════════════════════════════
 #  קיים - לא שונה
 # ══════════════════════════════════════════════
 def send_email(subject, body, to_email, cc_email=''):
-    from_email  = 'pngis@gmail.com'
+    from_email  = 'pngis@pngroup.co.il'
     password    = os.getenv('SMTP_PASSWORD', '')
-    smtp_server = 'smtp.gmail.com'
+    smtp_server = 'smtp.office365.com'
     smtp_port   = 587
 
     msg            = MIMEMultipart()
@@ -188,15 +317,6 @@ def get_s3_client():
     )
 
 
-@app.route('/chat')
-def chat():
-    return render_template(
-        'chat.html',
-        airtable_token = AIRTABLE_TOKEN,
-        airtable_base  = AIRTABLE_BASE_ID
-    )
-
-
 @app.route('/upload-file', methods=['POST'])
 def upload_file():
     if 'file' not in request.files:
@@ -255,6 +375,5 @@ def notify():
 
 if __name__ == '__main__':
     port = int(os.getenv('PORT', 80))
-    print(f'Chat Server → http://localhost:{port}/chat?call_num=XXX')
     print(f'Agent Login → http://localhost:{port}/login')
     app.run(host='0.0.0.0', port=port, debug=False)
